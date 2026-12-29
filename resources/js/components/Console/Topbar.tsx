@@ -2,6 +2,16 @@ import { useState, useEffect, useRef, useSyncExternalStore } from 'react';
 import { router } from '@inertiajs/react';
 
 type MenuItem = { label: string; action?: () => void } | { separator: true };
+type NativeDisplay = { id: number | string; label: string; width: number; height: number; primary: boolean; selected: boolean };
+
+function xsrfHeaders(): HeadersInit {
+    const m = document.cookie.match(/(?:^|; )XSRF-TOKEN=([^;]+)/);
+    return {
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        ...(m ? { 'X-XSRF-TOKEN': decodeURIComponent(m[1]) } : {}),
+    };
+}
 
 function getSnapshot() { return localStorage.getItem('lc-dark-mode') === 'true'; }
 function getServerSnapshot() { return false; }
@@ -15,6 +25,36 @@ export default function Topbar() {
     const [importing, setImporting]   = useState(false);
     const containerRef = useRef<HTMLDivElement>(null);
     const fileInputRef = useRef<HTMLInputElement>(null);
+
+    // Desktop app only: list of monitors so Live can be sent to the projector.
+    const [displays, setDisplays] = useState<NativeDisplay[] | null>(null);
+
+    useEffect(() => {
+        fetch('/native/displays', { headers: { Accept: 'application/json' }, credentials: 'same-origin' })
+            .then(r => (r.ok ? r.json() : null))
+            .then(d => { if (d?.native) setDisplays(d.displays); })
+            .catch(() => {});
+    }, []);
+
+    const openLive = () => {
+        if (displays) {
+            fetch('/native/live/open', { method: 'POST', headers: xsrfHeaders(), credentials: 'same-origin' });
+        } else {
+            window.open('/live', 'lifecast-live-window');
+        }
+    };
+
+    const closeLive = () => {
+        fetch('/native/live/close', { method: 'POST', headers: xsrfHeaders(), credentials: 'same-origin' });
+    };
+
+    const selectDisplay = (id: number | string) => {
+        fetch('/native/display', {
+            method: 'POST', headers: xsrfHeaders(), credentials: 'same-origin', body: JSON.stringify({ id }),
+        })
+            .then(r => (r.ok ? r.json() : null))
+            .then(d => { if (d) setDisplays(d.displays); });
+    };
 
     const isDark = useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
 
@@ -76,7 +116,17 @@ export default function Topbar() {
             { label: 'Import Schedule' },
         ],
         display: [
-            { label: 'Show Live Output', action: () => { closeMenu(); window.open('/live', 'lifecast-live-window'); } },
+            { label: 'Show Live Output', action: () => { closeMenu(); openLive(); } },
+            ...(displays ? [{ label: 'Close Live Output (Esc)', action: () => { closeMenu(); closeLive(); } } as MenuItem] : []),
+            ...(displays && displays.length > 0 ? [
+                { separator: true } as MenuItem,
+                { label: 'Live output on:' },
+                ...displays.map(d => ({
+                    label: `${d.selected ? '✓ ' : '\u00A0\u00A0\u00A0'}${d.label} — ${d.width}×${d.height}${d.primary ? ' (main)' : ''}`,
+                    action: () => selectDisplay(d.id),
+                })),
+                { separator: true } as MenuItem,
+            ] : []),
             { label: 'Preview Screen' },
             { label: 'Output Settings' },
         ],
@@ -141,7 +191,7 @@ export default function Topbar() {
 
                 <button
                     className="lc-btn-open-live"
-                    onClick={() => window.open('/live', 'lifecast-live-window')}
+                    onClick={openLive}
                 >
                     <span className="lc-live-dot" />
                     Open Live Window

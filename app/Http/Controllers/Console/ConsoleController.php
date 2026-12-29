@@ -63,7 +63,7 @@ class ConsoleController extends Controller
         $imagePath = null;
         if ($request->bg_type === 'image' && $request->hasFile('bg_image')) {
             $stored    = $request->file('bg_image')->store('themes', 'public');
-            $imagePath = '/storage/' . $stored;
+            $imagePath = Storage::disk('public')->url($stored);
         }
 
         Theme::create([

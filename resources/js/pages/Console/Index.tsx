@@ -219,7 +219,9 @@ export default function Index({ songFolders, uncategorizedSongs, verseFolders, s
 
     const handleScheduleItemClick = (type: string, schedulableId: number) => {
         if (type === 'Song') {
-            router.get('/console', { song: schedulableId });
+            // Same as picking from the library: load into Preview only, keep Live untouched.
+            handleSongSelect();
+            router.get('/console', { song: schedulableId }, { preserveState: true, preserveScroll: true, only: ['selectedSong'] });
         } else if (type === 'SavedVerse') {
             const verse = [...savedVerses, ...verseFolders.flatMap(f => f.verses)].find(v => v.id === schedulableId);
             if (verse) handleVerseSelect(verse);

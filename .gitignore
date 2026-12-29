@@ -15,6 +15,9 @@
 .env
 .env.backup
 .env.production
+.env.mysql.bak
+/database/database.sqlite
+/storage/backups
 .phpactor.json
 .phpunit.result.cache
 Homestead.json
@@ -27,3 +30,9 @@ yarn-error.log
 /.nova
 /.vscode
 /.zed
+
+# Desktop app (NativePHP): build output, downloaded PHP binaries, local databases
+/nativephp
+/database/nativephp.sqlite*
+/database/*.sqlite-wal
+/database/*.sqlite-shm

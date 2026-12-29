@@ -128,24 +128,29 @@ class BibleController extends Controller
         $data = $response->json('data');
         $html = $data['content'] ?? '';
 
-        // Extract per-verse chunks: <span class="v">N</span>…text… up to next verse span
+        // Extract per-verse chunks: <span data-sid="JHN 3:16" class="v">N</span>…text… up to next verse span
         preg_match_all(
-            '/<span[^>]+class="v"[^>]*>\s*(\d+)\s*<\/span>(.*?)(?=<span[^>]+class="v"|$)/is',
+            '/<span([^>]+class="v"[^>]*)>\s*(\d+)\s*<\/span>(.*?)(?=<span[^>]+class="v"|$)/is',
             $html,
             $m,
             PREG_SET_ORDER
         );
 
         if (!empty($m)) {
-            $verses = array_map(fn($match) => [
-                'number' => (int) $match[1],
-                'text'   => trim(preg_replace('/\s+/', ' ', strip_tags($match[2]))),
-            ], $m);
+            $verses = array_map(function ($match) {
+                $chapter = preg_match('/data-sid="[^"]*?(\d+):\d+"/', $match[1], $sid) ? (int) $sid[1] : null;
+
+                return [
+                    'chapter' => $chapter,
+                    'number'  => (int) $match[2],
+                    'text'    => trim(preg_replace('/\s+/', ' ', strip_tags($match[3]))),
+                ];
+            }, $m);
         } else {
-            $verses = [['number' => null, 'text' => trim(preg_replace('/\s+/', ' ', strip_tags($html)))]];
+            $verses = [['chapter' => null, 'number' => null, 'text' => trim(preg_replace('/\s+/', ' ', strip_tags($html)))]];
         }
 
-        $content = implode(' ', array_column($verses, 'text'));
+        $content = $this->composeContent($verses);
 
         return response()->json([
             'reference' => $data['reference'] ?? $cleanRef,
@@ -224,26 +229,63 @@ class BibleController extends Controller
 
         // Match: BookName Chapter:VerseStart[-VerseEnd]
         // e.g. "John 3:16", "Romans 8:28-30", "1 Corinthians 13:4-7"
-        if (!preg_match('/^(.+?)\s+(\d+):(\d+)(?:-(\d+))?$/i', $ref, $m)) {
+        // Also: "John 3:16-4:2" (range across chapters)
+        if (!preg_match('/^(.+?)\s+(\d+):(\d+)(?:\s*[-–]\s*(?:(\d+):)?(\d+))?$/iu', $ref, $m)) {
             return null;
         }
 
-        $bookKey = strtolower(trim($m[1]));
-        $chapter = $m[2];
-        $vStart  = $m[3];
-        $vEnd    = $m[4] ?? null;
+        $bookKey    = strtolower(trim($m[1]));
+        $chapter    = $m[2];
+        $vStart     = $m[3];
+        $endChapter = ($m[4] ?? '') !== '' ? $m[4] : null;
+        $vEnd       = $m[5] ?? null;
 
         $book = self::BOOKS[$bookKey] ?? null;
         if (!$book) return null;
 
         [$bookId, $testament] = $book;
 
+        $endCh = $endChapter ?? $chapter;
+
         $passageId = $vEnd
-            ? "{$bookId}.{$chapter}.{$vStart}-{$bookId}.{$chapter}.{$vEnd}"
+            ? "{$bookId}.{$chapter}.{$vStart}-{$bookId}.{$endCh}.{$vEnd}"
             : "{$bookId}.{$chapter}.{$vStart}";
 
-        $cleanRef = ucwords($m[1]) . ' ' . $chapter . ':' . $vStart . ($vEnd ? '-' . $vEnd : '');
+        $cleanRef = ucwords($m[1]) . ' ' . $chapter . ':' . $vStart
+            . ($vEnd ? '-' . ($endChapter ? $endChapter . ':' : '') . $vEnd : '');
 
         return compact('passageId', 'testament', 'cleanRef') + ['reference' => $cleanRef];
+    }
+
+    /**
+     * Single verse → plain text. Several verses → each one prefixed with its number
+     * (superscript), and the first verse of a new chapter prefixed with "chapter:verse".
+     */
+    private function composeContent(array $verses): string
+    {
+        if (count($verses) <= 1) {
+            return implode(' ', array_column($verses, 'text'));
+        }
+
+        $sup = ['0' => '⁰', '1' => '¹', '2' => '²', '3' => '³', '4' => '⁴', '5' => '⁵', '6' => '⁶', '7' => '⁷', '8' => '⁸', '9' => '⁹'];
+        $prevChapter = null;
+        $parts = [];
+
+        foreach ($verses as $i => $v) {
+            if ($v['number'] === null) {
+                $parts[] = $v['text'];
+                continue;
+            }
+
+            $newChapter = $v['chapter'] !== null && $prevChapter !== null && $v['chapter'] !== $prevChapter;
+            $marker = $newChapter
+                ? $v['chapter'] . ':' . $v['number']
+                : strtr((string) $v['number'], $sup);
+
+            $parts[] = $marker . ' ' . $v['text'];
+            $prevChapter = $v['chapter'] ?? $prevChapter;
+        }
+
+        return implode(' ', $parts);
     }
 }

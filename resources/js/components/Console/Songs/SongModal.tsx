@@ -1,19 +1,23 @@
-import { useState, useRef, useEffect } from 'react';
 import { useForm } from '@inertiajs/react';
+import { useState, useEffect, useMemo } from 'react';
 import CustomSelect from '@/components/Console/Shared/CustomSelect';
 import type { SongFolder, SlideData } from '@/pages/Console/Index';
-
-const TYPE_META = {
-    verse:  { label: 'Verse',      badgeClass: 'lc-ib-verse',  bgClass: 'lc-tagged-verse',  name: 'Verse',      key: 'V' },
-    chorus: { label: 'Chorus',     badgeClass: 'lc-ib-chorus', bgClass: 'lc-tagged-chorus', name: 'Chorus',     key: 'C' },
-    pre:    { label: 'Pre-Chorus', badgeClass: 'lc-ib-pre',    bgClass: 'lc-tagged-pre',    name: 'Pre-Chorus', key: 'P' },
-    bridge: { label: 'Bridge',     badgeClass: 'lc-ib-bridge', bgClass: 'lc-tagged-bridge', name: 'Bridge',     key: 'B' },
-    tag:    { label: 'Tag',        badgeClass: 'lc-ib-tag',    bgClass: 'lc-tagged-tag',    name: 'Tag',        key: 'T' },
-    outro:  { label: 'Outro',      badgeClass: 'lc-ib-outro',  bgClass: 'lc-tagged-outro',  name: 'Outro',      key: 'O' },
-} as const;
-
-type TagType = keyof typeof TYPE_META;
-interface SectionChip { type: TagType; badgeLabel: string; }
+import {
+    SECTION_TYPES,
+    autoSplit,
+    deriveSlides,
+    labelToType,
+    placeMarker,
+    plainText,
+    removeToken,
+    replaceToken,
+    sectionLabels,
+    textFromTokens,
+    tokensFromSlides,
+    tokensFromText,
+    uid,
+} from './lyricsModel';
+import type { SectionType, Token } from './lyricsModel';
 
 export interface EditSongData {
     id: number;
@@ -30,266 +34,331 @@ interface Props {
     editData?: EditSongData;
 }
 
-const KEY_MAP: Partial<Record<string, TagType>> = {
-    v: 'verse', c: 'chorus', p: 'pre', b: 'bridge', t: 'tag', o: 'outro',
-};
-
-function labelToType(label: string | null): TagType | null {
-    if (!label) return null;
-    if (label.startsWith('V') || label === 'Verse') return 'verse';
-    if (label === 'C' || label === 'Chorus') return 'chorus';
-    if (label === 'PC' || label === 'Pre-Chorus') return 'pre';
-    if (label === 'B' || label === 'Bridge') return 'bridge';
-    if (label === 'T' || label === 'Tag') return 'tag';
-    if (label === 'O' || label === 'Outro') return 'outro';
-    return null;
+interface LyricsResult {
+    id: number;
+    title: string;
+    artist: string;
+    album: string;
+    duration: number | null;
+    lyrics: string;
 }
 
-function escHtml(s: string): string {
-    return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-}
+type Step = 'source' | 'editor';
+type SourceTab = 'search' | 'paste';
+/** What is being dragged/armed: a new marker from the palette, or an existing one. */
+type Payload =
+    | { kind: 'new-sec'; type: SectionType }
+    | { kind: 'new-cut' }
+    | { kind: 'move'; id: string };
 
-function buildEditorHtml(slides: SlideData[]): string {
-    return slides.map(slide => {
-        const type  = labelToType(slide.label);
-        const inner = escHtml(slide.content).replace(/\n/g, '<br>');
-        if (!type) return inner;
-        const meta = TYPE_META[type];
-        return `<span class="lc-tagged-section ${meta.bgClass}" data-type="${type}"><span class="lc-inline-badge ${meta.badgeClass}" contenteditable="false">${escHtml(slide.label ?? meta.label)}</span>${inner}</span>`;
-    }).join('<br>');
-}
+const LINES_OPTIONS = [
+    { value: '2', label: '2 lines per slide' },
+    { value: '4', label: '4 lines per slide' },
+    { value: '6', label: '6 lines per slide' },
+    { value: '0', label: 'Whole stanza' },
+];
 
-function domToText(node: Node): string {
-    if (node.nodeType === Node.TEXT_NODE) return node.textContent ?? '';
-    if (node.nodeName === 'BR') return '\n';
-    if (node.nodeType === Node.ELEMENT_NODE) {
-        const inner = Array.from(node.childNodes).map(domToText).join('');
-        const tag   = (node as HTMLElement).tagName;
-        return (tag === 'DIV' || tag === 'P') ? inner + '\n' : inner;
+/** Join class names, skipping falsy ones (keeps the formatter from mangling spaces). */
+const cx = (...c: (string | false | null | undefined)[]) =>
+    c.filter(Boolean).join(' ');
+
+const fmtDuration = (s: number | null) =>
+    s ? `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}` : '';
+
+/** Mounted fresh every time it opens, so all state starts from the props. */
+export default function SongModal(props: Props) {
+    if (!props.open) {
+        return null;
     }
-    return '';
+
+    return <SongModalInner {...props} />;
 }
 
-export default function SongModal({ open, onClose, songFolders, editData }: Props) {
+function SongModalInner({ onClose, songFolders, editData }: Props) {
     const form = useForm({
-        title:     '',
-        author:    '',
-        folder_id: songFolders[0]?.id?.toString() ?? '',
-        theme_id:  '',
-        slides:    [] as { label: string; content: string }[],
+        title: editData?.title ?? '',
+        author: editData?.author ?? '',
+        folder_id: editData
+            ? (editData.folderId?.toString() ?? '')
+            : (songFolders[0]?.id?.toString() ?? ''),
+        theme_id: '',
+        slides: [] as { label: string | null; content: string }[],
     });
 
-    const editorRef     = useRef<HTMLDivElement>(null);
-    const editorHtmlRef = useRef('');
+    const [step, setStep] = useState<Step>(editData ? 'editor' : 'source');
+    const [tab, setTab] = useState<SourceTab>(editData ? 'paste' : 'search');
+    const [tokens, setTokens] = useState<Token[]>(() =>
+        editData ? tokensFromSlides(editData.slides) : [],
+    );
+    const [view, setView] = useState<'arrange' | 'text'>('arrange');
+    const [textDraft, setTextDraft] = useState('');
+    const [pasteText, setPasteText] = useState('');
+    const [linesPerSlide, setLinesPerSlide] = useState<string>(
+        () => localStorage.getItem('lc-lines-per-slide') ?? '4',
+    );
+    const [noSlidesError, setNoSlidesError] = useState(false);
 
-    const [step, setStep]                     = useState<1 | 2>(1);
-    const [sections, setSections]             = useState<SectionChip[]>([]);
-    const [hasSelection, setHasSelection]     = useState(false);
-    const [noSlidesError, setNoSlidesError]   = useState(false);
-    const [retagMenu, setRetagMenu]           = useState<{ el: HTMLElement; x: number; y: number } | null>(null);
-    const [dragIdx, setDragIdx]               = useState<number | null>(null);
-    const [dropIdx, setDropIdx]               = useState<number | null>(null);
+    // Search
+    const [query, setQuery] = useState(
+        editData ? `${editData.title} ${editData.author ?? ''}`.trim() : '',
+    );
+    const [results, setResults] = useState<LyricsResult[] | null>(null);
+    const [searching, setSearching] = useState(false);
+    const [searchError, setSearchError] = useState<string | null>(null);
+    const [picked, setPicked] = useState<LyricsResult | null>(null);
 
-    const updateSections = () => {
-        const tagged = Array.from(editorRef.current?.querySelectorAll('.lc-tagged-section') ?? []);
-        setSections(tagged.map(span => ({
-            type:       span.getAttribute('data-type') as TagType,
-            badgeLabel: span.querySelector('.lc-inline-badge')?.textContent ?? '',
-        })));
-    };
+    // Drag & drop / click-to-place
+    const [dragging, setDragging] = useState<Payload | null>(null);
+    const [armed, setArmed] = useState<Payload | null>(null);
+    const [overGap, setOverGap] = useState<number | null>(null);
+    const [menu, setMenu] = useState<{
+        id: string;
+        x: number;
+        y: number;
+    } | null>(null);
 
-    // Reset when modal opens — skip step 1 for edits since metadata is already known
     useEffect(() => {
-        if (!open) return;
-        setStep(editData ? 2 : 1);
-        setSections([]);
-        setHasSelection(false);
-        setNoSlidesError(false);
-        setRetagMenu(null);
-        editorHtmlRef.current = editData ? buildEditorHtml(editData.slides) : '';
+        localStorage.setItem('lc-lines-per-slide', linesPerSlide);
+    }, [linesPerSlide]);
 
-        if (editData) {
-            form.setData({
-                title:     editData.title,
-                author:    editData.author ?? '',
-                folder_id: editData.folderId?.toString() ?? '',
-                theme_id:  '',
-                slides:    [],
-            });
-        } else {
-            form.reset();
-        }
-        // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [open]);
-
-    // Populate editor whenever step becomes 2
+    // Close the marker menu on outside click
     useEffect(() => {
-        if (step !== 2 || !editorRef.current) return;
-        editorRef.current.innerHTML = editorHtmlRef.current;
-        updateSections();
-        setTimeout(() => editorRef.current?.focus(), 50);
-        // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [step]);
-
-    // Track text selection to enable tag buttons / keyboard shortcuts
-    useEffect(() => {
-        const handler = () => {
-            const sel = window.getSelection();
-            setHasSelection(!!(sel && !sel.isCollapsed && editorRef.current?.contains(sel.anchorNode)));
-        };
-        document.addEventListener('selectionchange', handler);
-        return () => document.removeEventListener('selectionchange', handler);
-    }, []);
-
-    // Close retag menu when clicking outside it
-    useEffect(() => {
-        if (!retagMenu) return;
-        const close = (e: MouseEvent) => {
-            if (!(e.target as HTMLElement).closest('.lc-retag-menu')) setRetagMenu(null);
-        };
-        document.addEventListener('mousedown', close);
-        return () => document.removeEventListener('mousedown', close);
-    }, [retagMenu]);
-
-    if (!open) return null;
-
-    // ── Helpers ──
-
-    const renumberVerses = () => {
-        let vc = 0;
-        editorRef.current?.querySelectorAll('.lc-tagged-section[data-type="verse"]').forEach(span => {
-            const badge = span.querySelector('.lc-inline-badge');
-            if (badge) badge.textContent = 'Verse ' + (++vc);
-        });
-    };
-
-    const tagSelection = (type: TagType) => {
-        const sel = window.getSelection();
-        if (!sel || sel.isCollapsed || !editorRef.current?.contains(sel.anchorNode)) return;
-
-        const range  = sel.getRangeAt(0).cloneRange();
-        const meta   = TYPE_META[type];
-        const count  = editorRef.current.querySelectorAll('.lc-tagged-section[data-type="verse"]').length;
-        const label  = type === 'verse' ? 'Verse ' + (count + 1) : meta.label;
-
-        const badge           = document.createElement('span');
-        badge.className       = `lc-inline-badge ${meta.badgeClass}`;
-        badge.textContent     = label;
-        badge.contentEditable = 'false';
-
-        const wrap = document.createElement('span');
-        wrap.className = `lc-tagged-section ${meta.bgClass}`;
-        wrap.setAttribute('data-type', type);
-        wrap.appendChild(badge);
-        wrap.appendChild(range.extractContents());
-        range.insertNode(wrap);
-
-        sel.removeAllRanges();
-        setHasSelection(false);
-        renumberVerses();
-        updateSections();
-    };
-
-    const applyRetag = (type: TagType) => {
-        if (!retagMenu) return;
-        const span = retagMenu.el;
-        const meta = TYPE_META[type];
-        span.className = `lc-tagged-section ${meta.bgClass}`;
-        span.setAttribute('data-type', type);
-        const badge = span.querySelector('.lc-inline-badge');
-        if (badge) {
-            badge.className = `lc-inline-badge ${meta.badgeClass}`;
-            if (type !== 'verse') badge.textContent = meta.label;
-        }
-        renumberVerses();
-        updateSections();
-        setRetagMenu(null);
-    };
-
-    const removeTag = () => {
-        if (!retagMenu) return;
-        const span = retagMenu.el;
-        const badge = span.querySelector('.lc-inline-badge');
-        if (badge) badge.remove();
-        const parent = span.parentNode!;
-        while (span.firstChild) parent.insertBefore(span.firstChild, span);
-        span.remove();
-        renumberVerses();
-        updateSections();
-        setRetagMenu(null);
-    };
-
-    // Clicking a badge opens the retag menu; clicking the section body just places the cursor
-    const handleEditorClick = (e: React.MouseEvent) => {
-        const badge = (e.target as HTMLElement).closest('.lc-inline-badge') as HTMLElement | null;
-        if (!badge) return;
-        e.preventDefault();
-        const section = badge.closest('.lc-tagged-section') as HTMLElement | null;
-        if (!section) return;
-        const rect = badge.getBoundingClientRect();
-        setRetagMenu({ el: section, x: rect.left, y: rect.bottom + 6 });
-    };
-
-    // Paste as plain text, converting \n → <br> so line breaks survive in the editor
-    const handlePaste = (e: React.ClipboardEvent) => {
-        e.preventDefault();
-        const text = e.clipboardData.getData('text/plain');
-        const sel = window.getSelection();
-        if (!sel || !sel.rangeCount) return;
-        const range = sel.getRangeAt(0);
-        range.deleteContents();
-        const frag = document.createDocumentFragment();
-        text.split('\n').forEach((line, i) => {
-            if (i > 0) frag.appendChild(document.createElement('br'));
-            if (line) frag.appendChild(document.createTextNode(line));
-        });
-        range.insertNode(frag);
-        range.collapse(false);
-        sel.removeAllRanges();
-        sel.addRange(range);
-    };
-
-    // Keyboard shortcuts: V C P B T O when text is selected in the editor
-    const handleEditorKeyDown = (e: React.KeyboardEvent) => {
-        if (!hasSelection || e.ctrlKey || e.metaKey || e.altKey) return;
-        const type = KEY_MAP[e.key.toLowerCase()];
-        if (type) { e.preventDefault(); tagSelection(type); }
-    };
-
-    const extractSlides = () =>
-        Array.from(editorRef.current?.querySelectorAll('.lc-tagged-section') ?? []).map(span => {
-            const badge = span.querySelector('.lc-inline-badge');
-            const label = badge?.textContent ?? '';
-            const clone = span.cloneNode(true) as HTMLElement;
-            clone.querySelector('.lc-inline-badge')?.remove();
-            const content = Array.from(clone.childNodes).map(domToText).join('').trim();
-            return { label, content };
-        }).filter(s => s.content.length > 0);
-
-    const reorderSections = (from: number, to: number) => {
-        const slides = extractSlides();
-        if (from < 0 || to < 0 || from >= slides.length || to >= slides.length) return;
-        const [moved] = slides.splice(from, 1);
-        slides.splice(to, 0, moved);
-        if (editorRef.current) {
-            editorRef.current.innerHTML = buildEditorHtml(slides);
-            renumberVerses();
-            updateSections();
-        }
-    };
-
-    const handleNext = () => {
-        if (!form.data.title.trim()) {
-            form.setError('title', 'Title is required');
+        if (!menu) {
             return;
         }
-        form.clearErrors('title');
-        setStep(2);
+
+        const close = (e: MouseEvent) => {
+            if (!(e.target as HTMLElement).closest('.lc-le-menu')) {
+                setMenu(null);
+            }
+        };
+        document.addEventListener('mousedown', close);
+
+        return () => document.removeEventListener('mousedown', close);
+    }, [menu]);
+
+    // Esc cancels an armed marker
+    useEffect(() => {
+        if (!armed) {
+            return;
+        }
+
+        const onKey = (e: KeyboardEvent) => {
+            if (e.key === 'Escape') {
+                setArmed(null);
+            }
+        };
+        window.addEventListener('keydown', onKey);
+
+        return () => window.removeEventListener('keydown', onKey);
+    }, [armed]);
+
+    const slides = useMemo(() => deriveSlides(tokens), [tokens]);
+    const labels = useMemo(() => sectionLabels(tokens), [tokens]);
+
+    const isEdit = !!editData;
+    const lines = Number(linesPerSlide) || null;
+
+    // ── Source step ──
+
+    const runSearch = async () => {
+        const q = (query || `${form.data.title} ${form.data.author}`).trim();
+
+        if (q.length < 2) {
+            return;
+        }
+
+        setQuery(q);
+        setSearching(true);
+        setSearchError(null);
+        setPicked(null);
+
+        try {
+            const res = await fetch(
+                `/console/lyrics/search?q=${encodeURIComponent(q)}`,
+                {
+                    headers: { Accept: 'application/json' },
+                    credentials: 'same-origin',
+                },
+            );
+            const data = await res.json();
+
+            if (!res.ok) {
+                throw new Error(data?.error ?? 'Search failed.');
+            }
+
+            setResults(data.results);
+            setPicked(data.results[0] ?? null);
+        } catch (e) {
+            setResults(null);
+            setSearchError(e instanceof Error ? e.message : 'Search failed.');
+        } finally {
+            setSearching(false);
+        }
     };
 
-    const handleBack = () => {
-        editorHtmlRef.current = editorRef.current?.innerHTML ?? '';
-        setStep(1);
+    const requireTitle = (fallback?: string) => {
+        const title = form.data.title.trim() || fallback?.trim() || '';
+
+        if (!title) {
+            form.setError('title', 'Title is required');
+
+            return false;
+        }
+
+        form.clearErrors('title');
+
+        return true;
+    };
+
+    const applyResult = (r: LyricsResult) => {
+        if (!requireTitle(r.title)) {
+            return;
+        }
+
+        form.setData((d) => ({
+            ...d,
+            title: d.title.trim() || r.title,
+            author: d.author.trim() || r.artist,
+        }));
+        setTokens(autoSplit(r.lyrics, lines));
+        setView('arrange');
+        setStep('editor');
+    };
+
+    const applyPaste = (split: boolean) => {
+        if (!requireTitle()) {
+            return;
+        }
+
+        setTokens(
+            split ? autoSplit(pasteText, lines) : tokensFromText(pasteText),
+        );
+        setView('arrange');
+        setStep('editor');
+    };
+
+    // ── Editor operations ──
+
+    const hasMarkers = tokens.some((t) => t.k === 'sec' || t.k === 'cut');
+
+    const reAutoSplit = () => {
+        if (
+            hasMarkers &&
+            !window.confirm(
+                'Auto-split replaces your current sections and slices. Continue?',
+            )
+        ) {
+            return;
+        }
+
+        setTokens(autoSplit(currentText(), lines));
+    };
+
+    const clearMarkers = () => {
+        if (!window.confirm('Remove every section label and slice?')) {
+            return;
+        }
+
+        setTokens(tokensFromText(currentText(true)));
+    };
+
+    /** The lyrics as text (from the text view if it is open). */
+    const currentText = (withoutMarkers = true) => {
+        const src = view === 'text' ? tokensFromText(textDraft) : tokens;
+
+        return withoutMarkers ? plainText(src) : textFromTokens(src);
+    };
+
+    const switchView = (v: 'arrange' | 'text') => {
+        if (v === view) {
+            return;
+        }
+
+        if (v === 'text') {
+            setTextDraft(textFromTokens(tokens));
+        } else {
+            setTokens(tokensFromText(textDraft));
+        }
+
+        setView(v);
+        setMenu(null);
+        setArmed(null);
+    };
+
+    const markerFor = (p: Payload): Token | null => {
+        if (p.kind === 'new-sec') {
+            return { id: uid(), k: 'sec', type: p.type };
+        }
+
+        if (p.kind === 'new-cut') {
+            return { id: uid(), k: 'cut' };
+        }
+
+        return tokens.find((t) => t.id === p.id) ?? null;
+    };
+
+    const dropAt = (at: number, p: Payload | null) => {
+        if (!p) {
+            return;
+        }
+
+        const marker = markerFor(p);
+
+        if (marker) {
+            setTokens((prev) => placeMarker(prev, at, marker));
+        }
+    };
+
+    const startDrag = (e: React.DragEvent, p: Payload) => {
+        e.dataTransfer.setData('text/plain', 'lc-marker');
+        e.dataTransfer.effectAllowed = 'move';
+        // Let the browser grab the drag image before re-rendering
+        requestAnimationFrame(() => setDragging(p));
+        setMenu(null);
+        setArmed(null);
+    };
+
+    const endDrag = () => {
+        setDragging(null);
+        setOverGap(null);
+    };
+
+    const handleSubmit = () => {
+        let finalTokens = tokens;
+
+        if (view === 'text') {
+            finalTokens = tokensFromText(textDraft);
+            setTokens(finalTokens);
+        }
+
+        const out = deriveSlides(finalTokens).map((s) => ({
+            label: s.label,
+            content: s.content,
+        }));
+
+        if (out.length === 0) {
+            setNoSlidesError(true);
+
+            return;
+        }
+
+        if (!form.data.title.trim()) {
+            form.setError('title', 'Title is required');
+
+            return;
+        }
+
+        setNoSlidesError(false);
+        form.transform((data) => ({ ...data, slides: out }));
+
+        if (editData) {
+            form.patch(`/console/songs/${editData.id}`, {
+                onSuccess: handleClose,
+            });
+        } else {
+            form.post('/console/songs', { onSuccess: handleClose });
+        }
     };
 
     const handleClose = () => {
@@ -297,201 +366,915 @@ export default function SongModal({ open, onClose, songFolders, editData }: Prop
         onClose();
     };
 
-    const handleSubmit = () => {
-        const slides = extractSlides();
-        if (slides.length === 0) { setNoSlidesError(true); return; }
-        setNoSlidesError(false);
-        form.transform(data => ({ ...data, slides }));
-        if (editData) {
-            form.patch(`/console/songs/${editData.id}`, { onSuccess: handleClose });
-        } else {
-            form.post('/console/songs', { onSuccess: handleClose });
+    // ── Rendering helpers ──
+
+    const menuToken = menu ? tokens.find((t) => t.id === menu.id) : undefined;
+    const draggedLabel = (p: Payload | null) =>
+        !p
+            ? ''
+            : p.kind === 'new-sec'
+              ? SECTION_TYPES[p.type].name
+              : p.kind === 'new-cut'
+                ? 'Slice'
+                : (() => {
+                      const t = tokens.find((x) => x.id === p.id);
+
+                      return t?.k === 'sec'
+                          ? (labels.get(t.id) ?? '')
+                          : 'Slice';
+                  })();
+    const draggedIsCut =
+        dragging?.kind === 'new-cut' ||
+        (dragging?.kind === 'move' &&
+            tokens.find((t) => t.id === dragging.id)?.k === 'cut');
+
+    /** Props that make an element a drop target meaning "insert before token `at`". */
+    const dropTarget = (at: number) => ({
+        onDragOver: (e: React.DragEvent) => {
+            if (!dragging) {
+                return;
+            }
+
+            e.preventDefault();
+            e.stopPropagation();
+
+            if (overGap !== at) {
+                setOverGap(at);
+            }
+        },
+        onDrop: (e: React.DragEvent) => {
+            e.preventDefault();
+            e.stopPropagation();
+            dropAt(at, dragging);
+            endDrag();
+        },
+        onClick: (e: React.MouseEvent) => {
+            if (armed) {
+                e.stopPropagation();
+                dropAt(at, armed);
+                setArmed(null);
+            }
+        },
+    });
+
+    /** Dashed line showing where the dragged label/slice will split the lyrics. */
+    const dropPreview = (at: number) => (
+        <div
+            key={`preview-${at}`}
+            className={cx('lc-le-drop-preview', draggedIsCut && 'cut')}
+            {...dropTarget(at)}
+        >
+            <span>
+                {draggedIsCut
+                    ? '✂ Slice here'
+                    : `${draggedLabel(dragging)} starts here`}
+            </span>
+        </div>
+    );
+
+    /** One block per marker: header (label or slice divider) and its lines. */
+    const renderCanvas = () => {
+        type Line = { words: { t: Token; i: number }[]; end: number };
+        type Block = { marker: Token | null; at: number; lines: Line[] };
+
+        const blocks: Block[] = [
+            { marker: null, at: 0, lines: [{ words: [], end: 0 }] },
+        ];
+
+        tokens.forEach((t, i) => {
+            const block = blocks[blocks.length - 1];
+            const line = block.lines[block.lines.length - 1];
+
+            if (t.k === 'w') {
+                line.words.push({ t, i });
+                line.end = i + 1;
+            } else if (t.k === 'br') {
+                line.end = i + 1;
+                block.lines.push({ words: [], end: i + 1 });
+            } else {
+                blocks.push({
+                    marker: t,
+                    at: i + 1,
+                    lines: [{ words: [], end: i + 1 }],
+                });
+            }
+        });
+
+        let slideNo = 0;
+        const showPreview = dragging !== null && overGap !== null;
+        const out: React.ReactNode[] = [];
+
+        blocks.forEach((block, bi) => {
+            // Trim empty lines at the start/end of a block; keep one blank line inside for stanza spacing
+            let lines = block.lines;
+
+            while (lines.length && lines[0].words.length === 0) {
+                lines = lines.slice(1);
+            }
+
+            while (lines.length && lines[lines.length - 1].words.length === 0) {
+                lines = lines.slice(0, -1);
+            }
+
+            const hasWords = lines.some((l) => l.words.length > 0);
+            const t = block.marker;
+
+            if (hasWords) {
+                slideNo++;
+            }
+
+            if (t) {
+                const isSec = t.k === 'sec';
+                out.push(
+                    <div
+                        key={t.id}
+                        className={cx(
+                            'lc-le-block-head',
+                            !isSec && 'cut',
+                            dragging?.kind === 'move' &&
+                                dragging.id === t.id &&
+                                'dragging',
+                        )}
+                    >
+                        <span
+                            draggable
+                            className={cx(
+                                'lc-le-marker',
+                                isSec ? `lc-ib-${t.type}` : 'lc-le-cut',
+                            )}
+                            title={
+                                isSec
+                                    ? 'Drag to move · click to change'
+                                    : 'Slice — drag to move · click to remove'
+                            }
+                            onDragStart={(e) =>
+                                startDrag(e, { kind: 'move', id: t.id })
+                            }
+                            onDragEnd={endDrag}
+                            onClick={(e) => {
+                                const r = (
+                                    e.currentTarget as HTMLElement
+                                ).getBoundingClientRect();
+                                setMenu({
+                                    id: t.id,
+                                    x: r.left,
+                                    y: r.bottom + 4,
+                                });
+                            }}
+                        >
+                            {isSec ? labels.get(t.id) : '✂ Sliced'}
+                        </span>
+                        {hasWords && (
+                            <span className="lc-le-slide-no">
+                                Slide {slideNo}
+                            </span>
+                        )}
+                    </div>,
+                );
+            } else if (
+                hasWords &&
+                tokens.some((x) => x.k === 'sec' || x.k === 'cut')
+            ) {
+                out.push(
+                    <div key="head-none" className="lc-le-block-head none">
+                        <span className="lc-le-nolabel">No label</span>
+                        <span className="lc-le-slide-no">Slide {slideNo}</span>
+                    </div>,
+                );
+            }
+
+            lines.forEach((line, li) => {
+                if (line.words.length === 0) {
+                    out.push(
+                        <div key={`b${bi}-${li}`} className="lc-le-blank" />,
+                    );
+
+                    return;
+                }
+
+                // Split the line where the preview goes (mid-line drop)
+                const parts: { t: Token; i: number }[][] = [[]];
+                line.words.forEach((w, wi) => {
+                    if (showPreview && overGap === w.i && wi > 0) {
+                        parts.push([]);
+                    }
+
+                    parts[parts.length - 1].push(w);
+                });
+
+                parts.forEach((words, pi) => {
+                    const first = words[0];
+
+                    if (showPreview && overGap === first.i) {
+                        out.push(dropPreview(first.i));
+                    }
+
+                    out.push(
+                        <div
+                            key={`l${bi}-${li}-${pi}`}
+                            className="lc-le-line"
+                            // Hovering the empty end of a line targets the start of the next line
+                            {...dropTarget(
+                                pi === parts.length - 1
+                                    ? line.end
+                                    : words[words.length - 1].i + 1,
+                            )}
+                        >
+                            {words.map((w) => (
+                                <span
+                                    key={w.t.id}
+                                    className={cx(
+                                        'lc-le-word',
+                                        armed && 'armed',
+                                    )}
+                                    {...dropTarget(w.i)}
+                                >
+                                    {(w.t as { text: string }).text}
+                                </span>
+                            ))}
+                        </div>,
+                    );
+                });
+            });
+        });
+
+        if (showPreview && overGap === tokens.length) {
+            out.push(dropPreview(tokens.length));
         }
+
+        out.push(
+            <div
+                key="tail"
+                className="lc-le-tail"
+                {...dropTarget(tokens.length)}
+            />,
+        );
+
+        return out;
     };
 
-    const isEdit = !!editData;
+    // ── Markup ──
 
     return (
-        <div className="lc-modal-backdrop" onClick={step === 1 ? handleClose : undefined}>
+        <div
+            className="lc-modal-backdrop"
+            onClick={step === 'source' ? handleClose : undefined}
+        >
             <div
-                className={`lc-modal lc-modal-song${step === 2 ? ' lc-modal-song-editor' : ''}`}
-                onClick={e => e.stopPropagation()}
+                className={cx(
+                    'lc-modal lc-modal-song',
+                    (step === 'editor' || (tab === 'search' && results)) &&
+                        'lc-modal-song-wide',
+                )}
+                onClick={(e) => e.stopPropagation()}
             >
-
-                {/* Header */}
                 <div className="lc-modal-header">
-                    {step === 2 ? (
+                    {step === 'editor' ? (
                         <div className="lc-modal-editor-heading">
-                            <span className="lc-modal-editor-label">Lyrics Editor</span>
-                            <span className="lc-modal-editor-song-name">{form.data.title || editData?.title}</span>
+                            <span className="lc-modal-editor-label">
+                                Lyrics Editor
+                            </span>
+                            <span className="lc-modal-editor-song-name">
+                                {form.data.title}
+                                {form.data.author ? (
+                                    <span className="lc-le-author">
+                                        {' '}
+                                        · {form.data.author}
+                                    </span>
+                                ) : null}
+                            </span>
                         </div>
                     ) : (
                         <span>{isEdit ? 'Edit Song' : 'New Song'}</span>
                     )}
-                    <button className="lc-modal-close" onClick={handleClose}>✕</button>
+                    <button className="lc-modal-close" onClick={handleClose}>
+                        ✕
+                    </button>
                 </div>
 
-                {/* ── Step 1: Song Details ── */}
-                {step === 1 && (
-                    <div className="lc-modal-body">
+                {/* ── Step 1: details + lyrics source ── */}
+                {step === 'source' && (
+                    <div className="lc-modal-body lc-le-source">
                         <div className="lc-form-cols">
                             <div className="lc-form-row">
-                                <label className="lc-modal-label">Title *</label>
+                                <label className="lc-modal-label">
+                                    Title *
+                                </label>
                                 <input
-                                    id="lc-song-title"
-                                    className={`lc-modal-input${form.errors.title ? ' error' : ''}`}
+                                    className={cx(
+                                        'lc-modal-input',
+                                        form.errors.title && 'error',
+                                    )}
                                     type="text"
                                     placeholder="e.g. Amazing Grace"
-                                    value={form.data.title}
-                                    onChange={e => form.setData('title', e.target.value)}
-                                    onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); handleNext(); } }}
                                     autoFocus
+                                    value={form.data.title}
+                                    onChange={(e) =>
+                                        form.setData('title', e.target.value)
+                                    }
+                                    onKeyDown={(e) => {
+                                        if (
+                                            e.key === 'Enter' &&
+                                            tab === 'search'
+                                        ) {
+                                            e.preventDefault();
+                                            runSearch();
+                                        }
+                                    }}
                                 />
-                                {form.errors.title && <span className="lc-modal-error">{form.errors.title}</span>}
+                                {form.errors.title && (
+                                    <span className="lc-modal-error">
+                                        {form.errors.title}
+                                    </span>
+                                )}
                             </div>
                             <div className="lc-form-row">
-                                <label className="lc-modal-label">Author</label>
+                                <label className="lc-modal-label">
+                                    Artist / Author
+                                </label>
                                 <input
                                     className="lc-modal-input"
                                     type="text"
-                                    placeholder="e.g. John Newton"
+                                    placeholder="e.g. Chris Tomlin"
                                     value={form.data.author}
-                                    onChange={e => form.setData('author', e.target.value)}
+                                    onChange={(e) =>
+                                        form.setData('author', e.target.value)
+                                    }
+                                    onKeyDown={(e) => {
+                                        if (
+                                            e.key === 'Enter' &&
+                                            tab === 'search'
+                                        ) {
+                                            e.preventDefault();
+                                            runSearch();
+                                        }
+                                    }}
+                                />
+                            </div>
+                            <div className="lc-form-row">
+                                <label className="lc-modal-label">Folder</label>
+                                <CustomSelect
+                                    value={form.data.folder_id}
+                                    onChange={(v) =>
+                                        form.setData('folder_id', v)
+                                    }
+                                    placeholder="— No folder —"
+                                    options={songFolders.map((f) => ({
+                                        value: String(f.id),
+                                        label: f.name,
+                                    }))}
                                 />
                             </div>
                         </div>
 
-                        <div className="lc-form-row">
-                            <label className="lc-modal-label">Folder</label>
-                            <CustomSelect
-                                value={form.data.folder_id}
-                                onChange={v => form.setData('folder_id', v)}
-                                placeholder="— No folder —"
-                                hasError={!!form.errors.folder_id}
-                                options={songFolders.map(f => ({ value: String(f.id), label: f.name }))}
-                            />
-                            {form.errors.folder_id && <span className="lc-modal-error">{form.errors.folder_id}</span>}
+                        <div className="lc-le-tabs">
+                            <button
+                                type="button"
+                                className={tab === 'search' ? 'active' : ''}
+                                onClick={() => setTab('search')}
+                            >
+                                🔎 Search online
+                            </button>
+                            <button
+                                type="button"
+                                className={tab === 'paste' ? 'active' : ''}
+                                onClick={() => setTab('paste')}
+                            >
+                                📋 Paste lyrics
+                            </button>
                         </div>
+
+                        {tab === 'search' && (
+                            <div className="lc-le-search">
+                                <div className="lc-le-search-bar">
+                                    <input
+                                        className="lc-modal-input"
+                                        type="text"
+                                        placeholder="Song title, artist… (leave empty to use the fields above)"
+                                        value={query}
+                                        onChange={(e) =>
+                                            setQuery(e.target.value)
+                                        }
+                                        onKeyDown={(e) => {
+                                            if (e.key === 'Enter') {
+                                                e.preventDefault();
+                                                runSearch();
+                                            }
+                                        }}
+                                    />
+                                    <button
+                                        type="button"
+                                        className="lc-modal-btn primary"
+                                        onClick={runSearch}
+                                        disabled={searching}
+                                    >
+                                        {searching ? 'Searching…' : 'Search'}
+                                    </button>
+                                </div>
+
+                                {searchError && (
+                                    <div className="lc-modal-error">
+                                        {searchError}
+                                    </div>
+                                )}
+                                {results && results.length === 0 && (
+                                    <div className="lc-le-empty">
+                                        No lyrics found. Try different words, or
+                                        paste the lyrics instead.
+                                    </div>
+                                )}
+
+                                {results && results.length > 0 && (
+                                    <div className="lc-le-results">
+                                        <div className="lc-le-result-list">
+                                            {results.map((r) => (
+                                                <button
+                                                    key={r.id}
+                                                    type="button"
+                                                    className={cx(
+                                                        'lc-le-result',
+                                                        picked?.id === r.id &&
+                                                            'active',
+                                                    )}
+                                                    onClick={() => setPicked(r)}
+                                                    onDoubleClick={() =>
+                                                        applyResult(r)
+                                                    }
+                                                >
+                                                    <span className="lc-le-result-title">
+                                                        {r.title}
+                                                    </span>
+                                                    <span className="lc-le-result-artist">
+                                                        {r.artist}
+                                                    </span>
+                                                    <span className="lc-le-result-meta">
+                                                        {[
+                                                            r.album,
+                                                            fmtDuration(
+                                                                r.duration,
+                                                            ),
+                                                        ]
+                                                            .filter(Boolean)
+                                                            .join(' · ')}
+                                                    </span>
+                                                </button>
+                                            ))}
+                                        </div>
+                                        <div className="lc-le-result-preview">
+                                            {picked ? (
+                                                <>
+                                                    <div className="lc-le-preview-head">
+                                                        <div>
+                                                            <strong>
+                                                                {picked.title}
+                                                            </strong>
+                                                            <span>
+                                                                {picked.artist}
+                                                            </span>
+                                                        </div>
+                                                        <button
+                                                            type="button"
+                                                            className="lc-modal-btn primary"
+                                                            onClick={() =>
+                                                                applyResult(
+                                                                    picked,
+                                                                )
+                                                            }
+                                                        >
+                                                            Use these lyrics →
+                                                        </button>
+                                                    </div>
+                                                    <pre className="lc-le-preview-text">
+                                                        {picked.lyrics}
+                                                    </pre>
+                                                </>
+                                            ) : (
+                                                <div className="lc-le-empty">
+                                                    Select a result to preview
+                                                    it.
+                                                </div>
+                                            )}
+                                        </div>
+                                    </div>
+                                )}
+                                <p className="lc-le-note">
+                                    Lyrics come from LRCLIB, a free community
+                                    database. Check them before use; projecting
+                                    lyrics in a service is covered by your
+                                    church's CCLI licence.
+                                </p>
+                            </div>
+                        )}
+
+                        {tab === 'paste' && (
+                            <div className="lc-le-paste">
+                                <textarea
+                                    className="lc-modal-input lc-le-paste-area"
+                                    placeholder={
+                                        'Paste the full lyrics here.\nLeave a blank line between stanzas so they can be split automatically.'
+                                    }
+                                    value={pasteText}
+                                    onChange={(e) =>
+                                        setPasteText(e.target.value)
+                                    }
+                                />
+                                <div className="lc-le-paste-actions">
+                                    <CustomSelect
+                                        value={linesPerSlide}
+                                        onChange={setLinesPerSlide}
+                                        options={LINES_OPTIONS}
+                                    />
+                                    <span className="lc-le-spacer" />
+                                    <button
+                                        type="button"
+                                        className="lc-modal-btn"
+                                        disabled={!pasteText.trim()}
+                                        onClick={() => applyPaste(false)}
+                                    >
+                                        Continue without splitting
+                                    </button>
+                                    <button
+                                        type="button"
+                                        className="lc-modal-btn primary"
+                                        disabled={!pasteText.trim()}
+                                        onClick={() => applyPaste(true)}
+                                    >
+                                        Auto-split &amp; continue →
+                                    </button>
+                                </div>
+                            </div>
+                        )}
                     </div>
                 )}
 
-                {/* ── Step 2: Lyrics Editor ── */}
-                {step === 2 && (
+                {/* ── Step 2: editor ── */}
+                {step === 'editor' && (
                     <div className="lc-song-editor-body">
-
-                        <div className="lc-song-editor-toolbar">
-                            <p className="lc-song-editor-instruct">
-                                Select lines → click or press a key to tag. Click a badge to change type. Drag chips to reorder.
-                            </p>
-                            <div className="lc-tag-buttons">
-                                {(Object.entries(TYPE_META) as [TagType, typeof TYPE_META[TagType]][]).map(([type, meta]) => (
-                                    <button
+                        <div className="lc-le-toolbar">
+                            <div className="lc-le-palette">
+                                {(
+                                    Object.keys(SECTION_TYPES) as SectionType[]
+                                ).map((type) => (
+                                    <span
                                         key={type}
-                                        type="button"
-                                        className={`lc-tag-btn lc-tag-btn-${type}${hasSelection ? ' ready' : ''}`}
-                                        onMouseDown={e => { e.preventDefault(); tagSelection(type); }}
+                                        draggable={view === 'arrange'}
+                                        className={cx(
+                                            'lc-le-chip',
+                                            `lc-ib-${type}`,
+                                            armed?.kind === 'new-sec' &&
+                                                armed.type === type &&
+                                                'armed',
+                                        )}
+                                        title="Drag between lines or words — or click, then click a word"
+                                        onDragStart={(e) =>
+                                            startDrag(e, {
+                                                kind: 'new-sec',
+                                                type,
+                                            })
+                                        }
+                                        onDragEnd={endDrag}
+                                        onClick={() =>
+                                            view === 'arrange' &&
+                                            setArmed((a) =>
+                                                a?.kind === 'new-sec' &&
+                                                a.type === type
+                                                    ? null
+                                                    : { kind: 'new-sec', type },
+                                            )
+                                        }
                                     >
-                                        {meta.name} <kbd className="lc-tag-kbd">{meta.key}</kbd>
-                                    </button>
+                                        {SECTION_TYPES[type].name}
+                                    </span>
                                 ))}
+                                <span
+                                    draggable={view === 'arrange'}
+                                    className={cx(
+                                        'lc-le-chip lc-le-chip-cut',
+                                        armed?.kind === 'new-cut' && 'armed',
+                                    )}
+                                    title="Slice: start a new slide here, keeping the same label"
+                                    onDragStart={(e) =>
+                                        startDrag(e, { kind: 'new-cut' })
+                                    }
+                                    onDragEnd={endDrag}
+                                    onClick={() =>
+                                        view === 'arrange' &&
+                                        setArmed((a) =>
+                                            a?.kind === 'new-cut'
+                                                ? null
+                                                : { kind: 'new-cut' },
+                                        )
+                                    }
+                                >
+                                    ✂ Slice
+                                </span>
+
+                                {dragging?.kind === 'move' && (
+                                    <span
+                                        className={cx(
+                                            'lc-le-trash',
+                                            overGap === -1 && 'over',
+                                        )}
+                                        onDragOver={(e) => {
+                                            e.preventDefault();
+                                            setOverGap(-1);
+                                        }}
+                                        onDragLeave={() => setOverGap(null)}
+                                        onDrop={(e) => {
+                                            e.preventDefault();
+                                            const p = dragging;
+
+                                            if (p?.kind === 'move') {
+                                                setTokens((prev) =>
+                                                    removeToken(prev, p.id),
+                                                );
+                                            }
+
+                                            endDrag();
+                                        }}
+                                    >
+                                        🗑 Drop to remove
+                                    </span>
+                                )}
+                            </div>
+
+                            <div className="lc-le-tools">
+                                <div className="lc-le-seg">
+                                    <button
+                                        type="button"
+                                        className={
+                                            view === 'arrange' ? 'active' : ''
+                                        }
+                                        onClick={() => switchView('arrange')}
+                                    >
+                                        Arrange
+                                    </button>
+                                    <button
+                                        type="button"
+                                        className={
+                                            view === 'text' ? 'active' : ''
+                                        }
+                                        onClick={() => switchView('text')}
+                                    >
+                                        Edit text
+                                    </button>
+                                </div>
+                                <CustomSelect
+                                    value={linesPerSlide}
+                                    onChange={setLinesPerSlide}
+                                    options={LINES_OPTIONS}
+                                />
+                                <button
+                                    type="button"
+                                    className="lc-modal-btn"
+                                    onClick={reAutoSplit}
+                                >
+                                    ⚡ Auto-split
+                                </button>
+                                <button
+                                    type="button"
+                                    className="lc-modal-btn"
+                                    onClick={clearMarkers}
+                                    disabled={!hasMarkers}
+                                >
+                                    Clear labels
+                                </button>
                             </div>
                         </div>
 
-                        <div
-                            ref={editorRef}
-                            className={`lc-lyrics-editor lc-lyrics-editor-full${noSlidesError ? ' error' : ''}`}
-                            contentEditable
-                            suppressContentEditableWarning
-                            spellCheck={false}
-                            data-placeholder="Paste your full song lyrics here…"
-                            onClick={handleEditorClick}
-                            onKeyDown={handleEditorKeyDown}
-                            onPaste={handlePaste}
-                            onInput={updateSections}
-                        />
+                        <p className="lc-song-editor-instruct">
+                            {view === 'arrange'
+                                ? armed
+                                    ? 'Click a word to place it before that word (Esc to cancel).'
+                                    : 'Drag a label or ✂ Slice between lines or words. A label starts a new section; a slice starts a new slide with the same label. Drag a marker to move it, click it to change it.'
+                                : 'Edit the words freely. Put [Chorus], [Verse], [Bridge]… on their own line or before a word to start a section, and // to slice.'}
+                        </p>
+
+                        <div className="lc-le-main">
+                            {view === 'arrange' ? (
+                                <div
+                                    className={cx(
+                                        'lc-le-canvas',
+                                        noSlidesError && 'error',
+                                        armed && 'armed',
+                                    )}
+                                >
+                                    {tokens.some((t) => t.k === 'w') ? (
+                                        renderCanvas()
+                                    ) : (
+                                        <div className="lc-le-empty">
+                                            No lyrics yet. Switch to “Edit text”
+                                            to type or paste them.
+                                        </div>
+                                    )}
+                                </div>
+                            ) : (
+                                <textarea
+                                    className="lc-modal-input lc-le-textarea"
+                                    spellCheck={false}
+                                    value={textDraft}
+                                    onChange={(e) =>
+                                        setTextDraft(e.target.value)
+                                    }
+                                    autoFocus
+                                />
+                            )}
+
+                            <aside className="lc-le-slides">
+                                <div className="lc-le-slides-head">
+                                    Slides{' '}
+                                    <span>
+                                        {
+                                            (view === 'text'
+                                                ? deriveSlides(
+                                                      tokensFromText(textDraft),
+                                                  )
+                                                : slides
+                                            ).length
+                                        }
+                                    </span>
+                                </div>
+                                <div className="lc-le-slides-list">
+                                    {(view === 'text'
+                                        ? deriveSlides(
+                                              tokensFromText(textDraft),
+                                          )
+                                        : slides
+                                    ).map((s, i) => (
+                                        <div key={i} className="lc-le-slide">
+                                            <div className="lc-le-slide-head">
+                                                <span className="lc-le-slide-num">
+                                                    {i + 1}
+                                                </span>
+                                                {s.label ? (
+                                                    <span
+                                                        className={`lc-inline-badge lc-ib-${s.type ?? labelToType(s.label) ?? 'verse'}`}
+                                                    >
+                                                        {s.label}
+                                                    </span>
+                                                ) : (
+                                                    <span className="lc-le-nolabel">
+                                                        No label
+                                                    </span>
+                                                )}
+                                            </div>
+                                            <div className="lc-le-slide-text">
+                                                {s.content}
+                                            </div>
+                                        </div>
+                                    ))}
+                                </div>
+                            </aside>
+                        </div>
 
                         {noSlidesError && (
-                            <span className="lc-modal-error">Tag at least one section before saving.</span>
+                            <span className="lc-modal-error">
+                                Add some lyrics before saving.
+                            </span>
                         )}
-
-                        {sections.length > 0 && (
-                            <div className="lc-sections-summary">
-                                {sections.map((s, i) => (
-                                    <div
-                                        key={i}
-                                        className={`lc-section-chip${dropIdx === i && dragIdx !== null && dragIdx !== i ? ' lc-chip-drop' : ''}`}
-                                        draggable
-                                        onDragStart={() => setDragIdx(i)}
-                                        onDragOver={e => { e.preventDefault(); setDropIdx(i); }}
-                                        onDragLeave={() => setDropIdx(null)}
-                                        onDrop={e => {
-                                            e.preventDefault();
-                                            if (dragIdx !== null && dragIdx !== i) reorderSections(dragIdx, i);
-                                            setDragIdx(null);
-                                            setDropIdx(null);
-                                        }}
-                                        onDragEnd={() => { setDragIdx(null); setDropIdx(null); }}
-                                    >
-                                        <span className="lc-chip-drag-handle" aria-hidden>⠿</span>
-                                        <span className={`lc-section-chip-badge lc-ib-${s.type}`}>{s.badgeLabel}</span>
-                                        {TYPE_META[s.type].name}
-                                    </div>
-                                ))}
-                            </div>
-                        )}
-
                     </div>
                 )}
 
-                {/* Retag context menu — click a badge to open */}
-                {retagMenu && (
+                {/* Marker menu */}
+                {menu && menuToken && (
                     <div
-                        className="lc-retag-menu"
-                        style={{ left: retagMenu.x, top: retagMenu.y }}
+                        className="lc-le-menu lc-retag-menu"
+                        style={{ left: menu.x, top: menu.y }}
                     >
-                        {(Object.entries(TYPE_META) as [TagType, typeof TYPE_META[TagType]][]).map(([type, meta]) => (
+                        {menuToken.k === 'sec' &&
+                            (Object.keys(SECTION_TYPES) as SectionType[]).map(
+                                (type) => (
+                                    <button
+                                        key={type}
+                                        className={`lc-retag-menu-btn lc-retag-btn-${type}`}
+                                        onMouseDown={(e) => {
+                                            e.preventDefault();
+                                            setTokens((prev) =>
+                                                replaceToken(
+                                                    prev,
+                                                    menuToken.id,
+                                                    {
+                                                        id: menuToken.id,
+                                                        k: 'sec',
+                                                        type,
+                                                    },
+                                                ),
+                                            );
+                                            setMenu(null);
+                                        }}
+                                    >
+                                        {SECTION_TYPES[type].name}
+                                    </button>
+                                ),
+                            )}
+                        {menuToken.k === 'sec' && (
                             <button
-                                key={type}
-                                className={`lc-retag-menu-btn lc-retag-btn-${type}`}
-                                onMouseDown={e => { e.preventDefault(); applyRetag(type); }}
+                                className="lc-retag-menu-btn"
+                                onMouseDown={(e) => {
+                                    e.preventDefault();
+                                    const name = window.prompt(
+                                        'Custom label (e.g. Ending, Vamp):',
+                                        labels.get(menuToken.id) ?? '',
+                                    );
+
+                                    if (name?.trim()) {
+                                        setTokens((prev) =>
+                                            replaceToken(prev, menuToken.id, {
+                                                id: menuToken.id,
+                                                k: 'sec',
+                                                type:
+                                                    labelToType(name) ??
+                                                    'verse',
+                                                custom: labelToType(name)
+                                                    ? undefined
+                                                    : name.trim(),
+                                            }),
+                                        );
+                                    }
+
+                                    setMenu(null);
+                                }}
                             >
-                                {meta.name}
+                                Custom…
                             </button>
-                        ))}
-                        <div className="lc-retag-menu-sep" />
+                        )}
+                        {menuToken.k === 'sec' && (
+                            <div className="lc-retag-menu-sep" />
+                        )}
                         <button
                             className="lc-retag-menu-btn lc-retag-btn-remove"
-                            onMouseDown={e => { e.preventDefault(); removeTag(); }}
+                            onMouseDown={(e) => {
+                                e.preventDefault();
+                                setTokens((prev) =>
+                                    removeToken(prev, menuToken.id),
+                                );
+                                setMenu(null);
+                            }}
                         >
-                            Remove tag
+                            {menuToken.k === 'cut'
+                                ? 'Remove slice'
+                                : 'Remove label'}
                         </button>
                     </div>
                 )}
 
-                {/* Footer */}
                 <div className="lc-modal-footer">
-                    {step === 1 ? (
+                    {step === 'source' ? (
                         <>
-                            <button type="button" className="lc-modal-btn" onClick={handleClose}>Cancel</button>
-                            <button type="button" className="lc-modal-btn primary" onClick={handleNext}>
-                                Lyrics →
+                            <button
+                                type="button"
+                                className="lc-modal-btn"
+                                onClick={handleClose}
+                            >
+                                Cancel
                             </button>
+                            {isEdit && (
+                                <button
+                                    type="button"
+                                    className="lc-modal-btn primary"
+                                    onClick={() => setStep('editor')}
+                                >
+                                    Back to editor →
+                                </button>
+                            )}
                         </>
                     ) : (
                         <>
-                            <button type="button" className="lc-modal-btn" onClick={handleBack}>← Back</button>
+                            <button
+                                type="button"
+                                className="lc-modal-btn"
+                                onClick={() => {
+                                    if (view === 'text') {
+                                        setTokens(tokensFromText(textDraft));
+                                    }
+
+                                    setPasteText(currentText(false));
+                                    setTab('paste');
+                                    setStep('source');
+                                }}
+                            >
+                                ← {isEdit ? 'Details / replace lyrics' : 'Back'}
+                            </button>
+                            <span className="lc-le-spacer" />
+                            <span className="lc-le-count">
+                                {slides.length} slide
+                                {slides.length === 1 ? '' : 's'}
+                            </span>
                             <button
                                 type="button"
                                 className="lc-modal-btn primary"
                                 disabled={form.processing}
                                 onClick={handleSubmit}
                             >
-                                {form.processing ? 'Saving…' : isEdit ? 'Update Song' : 'Save Song'}
+                                {form.processing
+                                    ? 'Saving…'
+                                    : isEdit
+                                      ? 'Update Song'
+                                      : 'Save Song'}
                             </button>
                         </>
                     )}
                 </div>
-
             </div>
         </div>
     );

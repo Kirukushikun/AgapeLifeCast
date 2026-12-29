@@ -3,13 +3,30 @@
 use App\Http\Controllers\Console\BibleController;
 use App\Http\Controllers\Console\ConsoleController;
 use App\Http\Controllers\Console\DataController;
+use App\Http\Controllers\Console\LyricsController;
 use App\Http\Controllers\Console\MediaController;
+use App\Http\Controllers\Console\NativeController;
 use App\Http\Controllers\Console\ScheduleController;
 use App\Http\Controllers\Console\SlideDeckController;
 use Illuminate\Support\Facades\Route;
+use Illuminate\Support\Facades\Storage;
 use Inertia\Inertia;
 
 Route::redirect('/', '/login')->name('home');
+
+// Serves uploaded media straight from the public disk. Needed by the packaged desktop app, where
+// storage lives in the user's AppData folder and there is no public/storage symlink (served at /files).
+// (BinaryFileResponse supports HTTP Range requests, so video seeking works.)
+Route::get('/files/{path}', function (string $path) {
+    $disk = Storage::disk('public');
+    try {
+        abort_unless($disk->exists($path), 404);
+
+        return response()->file($disk->path($path));
+    } catch (\League\Flysystem\PathTraversalDetected) {
+        abort(404);
+    }
+})->where('path', '.*')->name('public-files');
 
 Route::middleware(['auth'])->group(function () {
     Route::get('/console', [ConsoleController::class, 'index'])->name('console.index');
@@ -55,6 +72,7 @@ Route::middleware(['auth'])->group(function () {
     Route::post('/console/schedule-presets/{preset}/load',        [ScheduleController::class, 'loadPreset'])->name('console.schedule-presets.load');
     Route::delete('/console/schedule-presets/{preset}',           [ScheduleController::class, 'destroyPreset'])->name('console.schedule-presets.destroy');
 
+    Route::get('/console/lyrics/search', [LyricsController::class, 'search'])->name('console.lyrics.search');
     Route::post('/console/songs',                    [ConsoleController::class, 'storeSong'])->name('console.songs.store');
     Route::patch('/console/songs/{song}',            [ConsoleController::class, 'updateSong'])->name('console.songs.update');
     Route::patch('/console/songs/{song}/move',       [ConsoleController::class, 'moveSong'])->name('console.songs.move');
@@ -64,6 +82,12 @@ Route::middleware(['auth'])->group(function () {
     // Data backup / restore
     Route::get('/console/export',  [DataController::class, 'export'])->name('console.export');
     Route::post('/console/import', [DataController::class, 'import'])->name('console.import');
+
+    // Desktop app (no-ops in the browser)
+    Route::get('/native/displays',   [NativeController::class, 'displays'])->name('native.displays');
+    Route::post('/native/display',   [NativeController::class, 'selectDisplay'])->name('native.display.select');
+    Route::post('/native/live/open', [NativeController::class, 'openLive'])->name('native.live.open');
+    Route::post('/native/live/close', [NativeController::class, 'closeLive'])->name('native.live.close');
 
     // Themes
     Route::post('/console/themes',                      [ConsoleController::class, 'storeTheme'])->name('console.themes.store');

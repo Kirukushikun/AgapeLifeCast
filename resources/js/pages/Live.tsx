@@ -206,6 +206,21 @@ export default function Live() {
         };
     }, []);
 
+    // Desktop app: Esc closes this frameless fullscreen window (the endpoint 404s harmlessly in a browser).
+    useEffect(() => {
+        const onKey = (e: KeyboardEvent) => {
+            if (e.key !== 'Escape') return;
+            const m = document.cookie.match(/(?:^|; )XSRF-TOKEN=([^;]+)/);
+            fetch('/native/live/close', {
+                method: 'POST',
+                credentials: 'same-origin',
+                headers: { Accept: 'application/json', ...(m ? { 'X-XSRF-TOKEN': decodeURIComponent(m[1]) } : {}) },
+            }).catch(() => {});
+        };
+        window.addEventListener('keydown', onKey);
+        return () => window.removeEventListener('keydown', onKey);
+    }, []);
+
     const { content, outputRatio } = displayState;
 
     const inner = !content

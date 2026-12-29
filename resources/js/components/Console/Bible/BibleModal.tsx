@@ -4,6 +4,7 @@ import CustomSelect from '@/components/Console/Shared/CustomSelect';
 import type { VerseFolder } from '@/pages/Console/Index';
 
 interface VerseChunk {
+    chapter?: number | null;
     number: number | null;
     text: string;
 }
@@ -240,7 +241,11 @@ export default function BibleModal({ open, onClose, verseFolders }: Props) {
                                             {result.verses.map((v, i) => (
                                                 <span key={i}>
                                                     {v.number !== null && (
-                                                        <sup className="lc-verse-num">{v.number}</sup>
+                                                        <sup className="lc-verse-num">
+                                                            {v.chapter && i > 0 && result.verses[i - 1].chapter !== v.chapter
+                                                                ? `${v.chapter}:${v.number}`
+                                                                : v.number}
+                                                        </sup>
                                                     )}
                                                     {v.text}
                                                     {i < result.verses.length - 1 && ' '}
